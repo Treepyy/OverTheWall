@@ -1,26 +1,6 @@
 #!/usr/bin/env python3
 """
 overthewall - convert WGZSkins (.lolgezi) custom skins into .fantome mods.
-
-Pipeline:
-  1. Parses the WGZSkins container and pulls out its zstd frames.
-  2. Locates the embedded League WAD *by structure* (its header is zeroed, so
-     we cannot rely on the "RW" magic or a zero-run) and the JPEG preview.
-  3. Validates every chunk (decompresses and checks the uncompressed size).
-  4. Auto-detects the champion from the bin plaintext (majority vote, so shared
-     particle references from other champions don't win).
-  5. Restores the WAD header (RW / v3.3) and, if the skin carries voice-over
-     banks at a locale path, peels those entries into <Champion>.<locale>.wad.client
-     so foreign VO actually loads on a global client.
-  6. Repackages everything as a .fantome zip with an ASCII-safe filename.
-
-Conversion is a faithful repackage only. It does **NOT** fix patch-compatibility;
-a skin built for an older patch can still crash and must be ported separately.
-
-Dependencies: zstandard, xxhash, pillow (pillow optional, only for the preview).
-Usage:
-    python overthewall.py skin.lolgezi [more.lolgezi ...] [-o OUTDIR]
-    python overthewall.py /path/to/folder -o OUTDIR      # batch a directory
 """
 from __future__ import annotations
 
@@ -28,24 +8,33 @@ import argparse
 import gzip
 import io
 import json
+import logging
 import os
 import re
 import struct
 import sys
 import zipfile
 from collections import Counter
+from dataclasses import dataclass
+from typing import Optional, Tuple, List, Dict, Set
 
 import zstandard as zstd
 import xxhash
 
 try:
     from PIL import Image
-except ImportError:  # preview is a nice-to-have, not required
+except ImportError:
     Image = None
 
+# --- Constants ---
 WGZ_MAGIC = b"WGZSkins"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 JPEG_MAGIC = b"\xff\xd8\xff"
+
+WAD_HEADER_SIZE = 268
+WAD_TOC_START = 272
+WAD_CHUNK_ENTRY_SIZE = 32
+
 KNOWN_LOCALES = {
     "en_US", "en_GB", "en_AU", "en_PH", "en_SG", "ja_JP", "ko_KR", "zh_CN",
     "zh_TW", "zh_MY", "es_ES", "es_MX", "es_AR", "fr_FR", "de_DE", "it_IT",
@@ -53,22 +42,43 @@ KNOWN_LOCALES = {
     "th_TH", "vi_VN", "id_ID",
 }
 
+_SKINS_RE = re.compile(rb"Characters/([A-Za-z0-9]+)/Skins")
+_ROOTBIN_RE = re.compile(rb"Characters/([A-Za-z0-9]+)/\1\.bin")
+_BANK_RE = re.compile(rb"ASSETS/Sounds/[ -~]+?\.(?:bnk|wpk)", re.IGNORECASE)
+_VO_LOCALE_RE = re.compile(r"/VO/([A-Za-z]{2}_[A-Za-z]{2})/", re.IGNORECASE)
+_ASSET_REF_RE = re.compile(rb"ASSETS/[ -~]+?\.(?:dds|tex|skn|skl|anm|bnk|wpk|scb|sco)", re.IGNORECASE)
+_CROSS_REF_RE = re.compile(rb"ASSETS/Characters/([A-Za-z0-9]+)/[ -~]+?\.(?:tex|dds|scb|sco)", re.IGNORECASE)
+_SKIN_SEG_RE = re.compile(r"/Skins/([^/]+)/", re.IGNORECASE)
+
+logger = logging.getLogger("overthewall")
+
 
 def xxh64(text: str) -> int:
     """League hashes WAD paths as xxh64 of the lowercased path (seed 0)."""
     return xxhash.xxh64(text.lower().encode("utf-8"), seed=0).intdigest()
 
 
-# --------------------------------------------------------------------------- #
-# WGZSkins container
-# --------------------------------------------------------------------------- #
-def read_frames(data: bytes) -> list[bytes]:
+@dataclass
+class Chunk:
+    """Represents a single entry in a League WAD file."""
+    path_hash: int
+    raw: bytes
+    csize: int
+    usize: int
+    ctype: int
+    checksum: int
+
+
+# --- Container Parsing ---
+def read_frames(data: bytes) -> List[bytes]:
     """Decompress every top-level zstd frame in a WGZSkins payload."""
     dctx = zstd.ZstdDecompressor()
-    frames: list[bytes] = []
-    pos = data.find(ZSTD_MAGIC, 64)  # frames start after the 64-byte header
+    frames: List[bytes] = []
+    pos = data.find(ZSTD_MAGIC, 64)
+    
     if pos < 0:
-        raise ValueError("no zstd frames found in container")
+        raise ValueError("No zstd frames found in container")
+        
     while 0 <= pos < len(data):
         dobj = dctx.decompressobj(read_across_frames=False)
         out = dobj.decompress(data[pos:])
@@ -76,76 +86,75 @@ def read_frames(data: bytes) -> list[bytes]:
         frames.append(out)
         pos += consumed
         if pos < len(data) and data[pos:pos + 4] != ZSTD_MAGIC:
-            pos = data.find(ZSTD_MAGIC, pos)  # skip any inter-frame padding
+            pos = data.find(ZSTD_MAGIC, pos)
+            
     return frames
 
 
 def looks_like_wad(buf: bytes) -> bool:
-    """Detect a League WAD v3 by its table structure (header may be zeroed)."""
-    if len(buf) < 300:
+    """Detect a League WAD v3 by its table structure."""
+    if len(buf) < WAD_TOC_START:
         return False
-    count = struct.unpack_from("<I", buf, 268)[0]
-    if not (0 < count < 500_000) or 272 + count * 32 > len(buf):
+    count = struct.unpack_from("<I", buf, WAD_HEADER_SIZE)[0]
+    if not (0 < count < 500_000) or WAD_TOC_START + count * WAD_CHUNK_ENTRY_SIZE > len(buf):
         return False
-    data_start = 272 + count * 32
-    # every chunk's data offset must point at/after the end of the TOC
+    data_start = WAD_TOC_START + count * WAD_CHUNK_ENTRY_SIZE
     return min(
-        struct.unpack_from("<QIII", buf, 272 + i * 32)[1] for i in range(count)
+        struct.unpack_from("<QIII", buf, WAD_TOC_START + i * WAD_CHUNK_ENTRY_SIZE)[1] 
+        for i in range(count)
     ) >= data_start
 
 
-def find_wad_and_preview(frames: list[bytes]) -> tuple[bytes, bytes | None]:
+def extract_wgz_payload(src_path: str) -> Tuple[bytes, Optional[bytes]]:
+    """Extracts WAD and Preview bytes from a WGZSkins file."""
+    with open(src_path, "rb") as f:
+        data = f.read()
+
+    if data[:8] != WGZ_MAGIC:
+        raise ValueError(f"{src_path}: not a valid WGZSkins (.lolgezi) file")
+
+    frames = read_frames(data)
     wad = next((f for f in frames if looks_like_wad(f)), None)
+    
     if wad is None:
-        raise ValueError("no WAD-structured frame found")
+        raise ValueError("No WAD-structured frame found in container")
+        
     preview = next((f for f in frames if f[:3] == JPEG_MAGIC), None)
+    logger.debug(f"Container: {len(data)/1e6:.1f}MB, {len(frames)} frames. WAD: {len(wad)/1e6:.1f}MB.")
+    
     return wad, preview
 
 
-# --------------------------------------------------------------------------- #
-# WAD chunks
-# --------------------------------------------------------------------------- #
-class Chunk:
-    __slots__ = ("path_hash", "raw", "csize", "usize", "ctype", "checksum")
-
-    def __init__(self, path_hash, raw, csize, usize, ctype, checksum):
-        self.path_hash = path_hash
-        self.raw = raw
-        self.csize = csize
-        self.usize = usize
-        self.ctype = ctype
-        self.checksum = checksum
-
-
-def read_chunks(wad: bytes) -> list[Chunk]:
-    count = struct.unpack_from("<I", wad, 268)[0]
+# --- WAD Chunk Management ---
+def read_chunks(wad: bytes) -> List[Chunk]:
+    """Parse chunks from a raw WAD byte sequence."""
+    count = struct.unpack_from("<I", wad, WAD_HEADER_SIZE)[0]
     chunks = []
     for i in range(count):
-        base = 272 + i * 32
+        base = WAD_TOC_START + i * WAD_CHUNK_ENTRY_SIZE
         path_hash, off, csize, usize = struct.unpack_from("<QIII", wad, base)
         ctype = wad[base + 20] & 0x0F
         checksum = struct.unpack_from("<Q", wad, base + 24)[0]
-        chunks.append(Chunk(path_hash, bytes(wad[off:off + csize]),
-                            csize, usize, ctype, checksum))
+        chunks.append(Chunk(path_hash, bytes(wad[off:off + csize]), csize, usize, ctype, checksum))
     return chunks
 
 
 def decompress_chunk(chunk: Chunk, dctx: zstd.ZstdDecompressor) -> bytes:
-    """Inflate one chunk. Types: 0 stored, 1 gzip, 3 zstd, 4 zstd subchunks."""
+    """Inflate one chunk based on its compression type."""
     if chunk.ctype == 0:
         return chunk.raw
     if chunk.ctype == 1:
         return gzip.decompress(chunk.raw)
-    # 2/3 = zstd, 4 = zstd split across subchunks
+    
     across = chunk.ctype == 4
     return dctx.decompressobj(read_across_frames=across).decompress(chunk.raw)
 
 
-def validate(chunks: list[Chunk]) -> tuple[int, int, list[int]]:
-    """Return (valid, total, failed_hashes); failed chunks don't match usize."""
+def validate_chunks(chunks: List[Chunk]) -> Tuple[int, int, List[int]]:
+    """Validates chunks by verifying decompressed sizes."""
     dctx = zstd.ZstdDecompressor()
     valid = 0
-    failed: list[int] = []
+    failed: List[int] = []
     for c in chunks:
         try:
             if len(decompress_chunk(c, dctx)) == c.usize:
@@ -157,21 +166,30 @@ def validate(chunks: list[Chunk]) -> tuple[int, int, list[int]]:
     return valid, len(chunks), failed
 
 
-# --------------------------------------------------------------------------- #
-# Detection: champion + locale voice banks
-# --------------------------------------------------------------------------- #
-_SKINS_RE = re.compile(rb"Characters/([A-Za-z0-9]+)/Skins")
-_ROOTBIN_RE = re.compile(rb"Characters/([A-Za-z0-9]+)/\1\.bin")
-_BANK_RE = re.compile(rb"ASSETS/Sounds/[ -~]+?\.(?:bnk|wpk)", re.IGNORECASE)
-_VO_LOCALE_RE = re.compile(r"/VO/([A-Za-z]{2}_[A-Za-z]{2})/", re.IGNORECASE)
-_ASSET_REF_RE = re.compile(
-    rb"ASSETS/[ -~]+?\.(?:dds|tex|skn|skl|anm|bnk|wpk|scb|sco)", re.IGNORECASE)
-# a particle asset that belongs to ANOTHER champion's WAD (white-box risk)
-_CROSS_REF_RE = re.compile(
-    rb"ASSETS/Characters/([A-Za-z0-9]+)/[ -~]+?\.(?:tex|dds|scb|sco)", re.IGNORECASE)
+def build_wad(chunks: List[Chunk]) -> bytes:
+    """Reassemble a valid WAD v3.3 from a list of chunks."""
+    n = len(chunks)
+    data_start = WAD_TOC_START + n * WAD_CHUNK_ENTRY_SIZE
+    head = bytearray(data_start)
+    body = bytearray()
+    
+    head[0:2] = b"RW"
+    head[2:4] = b"\x03\x03" # v3.3
+    struct.pack_into("<I", head, WAD_HEADER_SIZE, n)
+    
+    for i, c in enumerate(chunks):
+        base = WAD_TOC_START + i * WAD_CHUNK_ENTRY_SIZE
+        struct.pack_into("<QIII", head, base, c.path_hash, len(body) + data_start, c.csize, c.usize)
+        head[base + 20] = c.ctype
+        head[base + 21] = 0
+        struct.pack_into("<Q", head, base + 24, c.checksum)
+        body += c.raw
+        
+    return bytes(head) + bytes(body)
 
 
-def _iter_decompressed(chunks, dctx):
+# --- Analysis & Logic ---
+def iter_decompressed(chunks: List[Chunk], dctx: zstd.ZstdDecompressor):
     for c in chunks:
         try:
             yield decompress_chunk(c, dctx)
@@ -179,220 +197,167 @@ def _iter_decompressed(chunks, dctx):
             continue
 
 
-def detect_champion(chunks: list[Chunk]) -> tuple[str, Counter]:
-    """Majority vote over Characters/<X>/ references.
-
-    Returns (exact_case_name, votes) so callers can report the tally.
-    """
+def detect_champion(chunks: List[Chunk]) -> Tuple[str, Counter]:
+    """Majority vote over character references to determine champion."""
     dctx = zstd.ZstdDecompressor()
     votes: Counter[str] = Counter()
-    case_for: dict[str, str] = {}
-    for d in _iter_decompressed(chunks, dctx):
+    case_for: Dict[str, str] = {}
+    
+    for d in iter_decompressed(chunks, dctx):
         if d[:4] != b"PROP":
-            # still scan raw bytes (some refs live outside PROP bins)
             for m in _SKINS_RE.findall(d):
                 name = m.decode()
                 votes[name.lower()] += 1
                 case_for.setdefault(name.lower(), name)
             continue
+            
         for m in _ROOTBIN_RE.findall(d):
             name = m.decode()
-            votes[name.lower()] += 2  # root-bin reference is a strong signal
+            votes[name.lower()] += 2 
             case_for[name.lower()] = name
         for m in _SKINS_RE.findall(d):
             name = m.decode()
             votes[name.lower()] += 1
             case_for.setdefault(name.lower(), name)
+            
     if not votes:
-        raise ValueError("could not detect champion from bins")
+        raise ValueError("Could not detect champion from bins")
+        
     champ = votes.most_common(1)[0][0]
     return case_for.get(champ, champ.capitalize()), votes
 
 
-def detect_locale_banks(chunks: list[Chunk]):
-    """Return (by_locale_hashes, banks) for VO banks present in this WAD.
-
-    by_locale_hashes: locale -> set of path-hashes (used to split the wad)
-    banks:            sorted list of (locale, path) for reporting
-    """
+def detect_locale_banks(chunks: List[Chunk]) -> Tuple[Dict[str, Set[int]], List[Tuple[str, str]]]:
+    """Group VO banks by their locale hashes."""
     dctx = zstd.ZstdDecompressor()
     present = {c.path_hash for c in chunks}
-    by_locale: dict[str, set[int]] = {}
-    banks: set[tuple[str, str]] = set()
-    for d in _iter_decompressed(chunks, dctx):
+    by_locale: Dict[str, Set[int]] = {}
+    banks: Set[Tuple[str, str]] = set()
+    
+    for d in iter_decompressed(chunks, dctx):
         if d[:4] != b"PROP":
             continue
         for raw_path in _BANK_RE.findall(d):
             path = raw_path.decode("latin1")
             m = _VO_LOCALE_RE.search(path)
             if not m:
-                continue  # SFX (no locale) stays in the champion wad
+                continue
             locale = m.group(1)
-            # normalize casing to the canonical form if we recognize it
-            canon = next((l for l in KNOWN_LOCALES if l.lower() == locale.lower()),
-                         locale)
+            canon = next((l for l in KNOWN_LOCALES if l.lower() == locale.lower()), locale)
             h = xxh64(path)
             if h in present:
                 by_locale.setdefault(canon, set()).add(h)
                 banks.add((canon, path))
+                
     return by_locale, sorted(banks)
 
 
-_SKIN_SEG_RE = re.compile(r"/Skins/([^/]+)/", re.IGNORECASE)
-
-
-def audit_references(chunks: list[Chunk]) -> tuple[dict[str, dict], str | None]:
-    """Scan bins for asset references; tally bundled vs not-bundled by type.
-
-    Returns (by_ext, primary_skin). Not-bundled references are usually shared
-    base-game assets (a skin reuses base animations, shared particles, etc.) and
-    are normal. The real red flag is a reference under the skin's *own* skin path
-    (primary_skin) that isn't bundled -> missing texture (white box), missing
-    mesh (invisible), etc. primary_skin is the Skins/<seg>/ most assets live in.
-    """
+def get_cross_champion_refs(chunks: List[Chunk], host: str) -> Tuple[Set[str], Counter, int]:
+    """Find texture/particle refs that point into ANOTHER champion's WAD."""
     dctx = zstd.ZstdDecompressor()
     present = {c.path_hash for c in chunks}
-    seen: set[str] = set()
-    for d in _iter_decompressed(chunks, dctx):
+    refs: Set[str] = set()
+    
+    for d in iter_decompressed(chunks, dctx):
         if d[:4] != b"PROP":
             continue
-        for raw in _ASSET_REF_RE.findall(d):
-            seen.add(raw.decode("latin1"))
-    by_ext: dict[str, dict] = {}
-    seg_votes: Counter[str] = Counter()
-    for ref in sorted(seen):
-        ext = ref.rsplit(".", 1)[-1].lower()
-        slot = by_ext.setdefault(ext, {"bundled": 0, "missing": []})
-        bundled = xxh64(ref) in present
-        if bundled:
-            slot["bundled"] += 1
-            m = _SKIN_SEG_RE.search(ref)
-            if m:  # only bundled assets vote for the skin's own path
-                seg_votes[m.group(1)] += 1
-        else:
-            slot["missing"].append(ref)
-    primary = seg_votes.most_common(1)[0][0] if seg_votes else None
-    return by_ext, primary
-
-
-def cross_champion_refs(chunks: list[Chunk], host: str):
-    """Find texture/particle refs that point into ANOTHER champion's WAD.
-
-    These are the classic white-box culprit: the bytes may even be bundled, but
-    the game resolves them from <OtherChampion>.wad (not loaded unless that
-    champion is in the game), so they render as blank white quads. Returns
-    (refs, by_source_counter, n_bundled).
-    """
-    dctx = zstd.ZstdDecompressor()
-    present = {c.path_hash for c in chunks}
-    refs: set[str] = set()
-    for d in _iter_decompressed(chunks, dctx):
-        if d[:4] != b"PROP":
-            continue
-        for m in _CROSS_REF_RE.finditer(d):  # finditer -> need full match, not group
+        for m in _CROSS_REF_RE.finditer(d):
             champ = m.group(1).decode()
             if champ.lower() == host.lower():
                 continue
             refs.add(m.group(0).decode("latin1"))
+            
     by_source = Counter(r.split("/")[2] for r in refs)
     n_bundled = sum(1 for r in refs if xxh64(r) in present)
     return refs, by_source, n_bundled
 
 
-def _localize_path(old: str, host: str) -> str:
-    """Map a foreign asset path to a collision-free host-local path that
-    resolves from the host champion's own WAD."""
-    after = old[len("ASSETS/Characters/"):]
-    return f"ASSETS/Characters/{host}/xport/" + after.replace("/", "_")
-
-
-def _replace_field_strings(field, mapping, counter):
-    """Recursively rewrite any string field whose value is a mapped path."""
-    data = getattr(field, "data", None)
-    if isinstance(data, str):
-        if data in mapping:
-            field.data = mapping[data]
-            counter[0] += 1
-    elif isinstance(data, list):
-        for i, it in enumerate(data):
-            if isinstance(it, str):
-                if it in mapping:
-                    data[i] = mapping[it]
-                    counter[0] += 1
-            else:
-                _replace_field_strings(it, mapping, counter)
-    elif isinstance(data, dict):
-        for k in list(data.keys()):
-            v = data[k]
-            if isinstance(v, str):
-                if v in mapping:
-                    data[k] = mapping[v]
-                    counter[0] += 1
-            else:
-                _replace_field_strings(v, mapping, counter)
-
-
-def localize_cross_champion(chunks: list[Chunk], host: str):
-    """Re-path every bundled cross-champion texture to a host-local path and
-    rewrite the references that point at it, so they resolve from the host WAD.
-
-    Needs pyRitoFile (pip install pyRitoFile) to safely re-serialize the bins,
-    since changing a path's length shifts nested size fields. Returns
-    (new_chunks, stats).
-    """
+def apply_cross_champion_fix(chunks: List[Chunk], host: str) -> Tuple[List[Chunk], Dict]:
+    """Localize cross-champion textures to host-local paths."""
     try:
-        import tempfile as _tf
+        import tempfile
         from pyritofile import BIN
     except ImportError:
-        raise RuntimeError(
-            "--fix-cross-champion requires the pyRitoFile package "
-            "(pip install pyRitoFile)")
+        raise RuntimeError("The --fix-cross-champion flag requires pyRitoFile (pip install pyRitoFile)")
 
-    refs, by_source, _ = cross_champion_refs(chunks, host)
+    refs, by_source, _ = get_cross_champion_refs(chunks, host)
     present = {c.path_hash for c in chunks}
-    mapping = {r: _localize_path(r, host) for r in refs if xxh64(r) in present}
-    stats = {"refs": len(refs), "mapped": len(mapping), "rewritten": 0,
-             "aliased": 0, "by_source": by_source}
+    
+    def localize_path(old: str) -> str:
+        after = old[len("ASSETS/Characters/"):]
+        return f"ASSETS/Characters/{host}/xport/" + after.replace("/", "_")
+
+    mapping = {r: localize_path(r) for r in refs if xxh64(r) in present}
+    stats = {"refs": len(refs), "mapped": len(mapping), "rewritten": 0, "aliased": 0, "by_source": by_source}
+    
     if not mapping:
         return chunks, stats
 
     cctx = zstd.ZstdCompressor(level=19)
     dctx = zstd.ZstdDecompressor()
     encoded = {k.encode("latin1") for k in mapping}
-    out: list[Chunk] = []
+    out: List[Chunk] = []
+
+    def replace_strings(field, cnt):
+        data = getattr(field, "data", None)
+        if isinstance(data, str) and data in mapping:
+            field.data = mapping[data]
+            cnt[0] += 1
+        elif isinstance(data, list):
+            for i, it in enumerate(data):
+                if isinstance(it, str) and it in mapping:
+                    data[i] = mapping[it]
+                    cnt[0] += 1
+                else:
+                    replace_strings(it, cnt)
+        elif isinstance(data, dict):
+            for k, v in list(data.items()):
+                if isinstance(v, str) and v in mapping:
+                    data[k] = mapping[v]
+                    cnt[0] += 1
+                else:
+                    replace_strings(v, cnt)
+
     for c in chunks:
         try:
             d = decompress_chunk(c, dctx)
         except Exception:
             out.append(c)
             continue
+            
         if d[:4] != b"PROP" or not any(k in d for k in encoded):
             out.append(c)
             continue
-        with _tf.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+            
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
             tf.write(d)
             inp = tf.name
+            
         b = BIN()
         b.read(inp)
         os.unlink(inp)
+        
         cnt = [0]
         for e in b.entries:
             for f in e.data:
-                _replace_field_strings(f, mapping, cnt)
+                replace_strings(f, cnt)
+                
         if cnt[0] == 0:
             out.append(c)
             continue
-        with _tf.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+            
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
             outp = tf.name
+            
         b.write(outp)
-        nd = open(outp, "rb").read()
+        with open(outp, "rb") as nd_file:
+            nd = nd_file.read()
         os.unlink(outp)
+        
         comp = cctx.compress(nd)
-        out.append(Chunk(c.path_hash, comp, len(comp), len(nd), 3,
-                        xxhash.xxh3_64(comp).intdigest()))
+        out.append(Chunk(c.path_hash, comp, len(comp), len(nd), 3, xxhash.xxh3_64(comp).intdigest()))
         stats["rewritten"] += cnt[0]
 
-    # add the foreign textures back under their new host-local hashes
     by_hash = {c.path_hash: c for c in chunks}
     have = {c.path_hash for c in out}
     for old, new in mapping.items():
@@ -402,232 +367,133 @@ def localize_cross_champion(chunks: list[Chunk], host: str):
             out.append(Chunk(nh, oc.raw, oc.csize, oc.usize, oc.ctype, oc.checksum))
             have.add(nh)
             stats["aliased"] += 1
+            
     return out, stats
 
 
-# --------------------------------------------------------------------------- #
-# Output
-# --------------------------------------------------------------------------- #
-def build_wad(chunks: list[Chunk]) -> bytes:
-    """Reassemble a valid WAD v3.3 from a list of chunks (header restored)."""
-    n = len(chunks)
-    data_start = 272 + n * 32
-    head = bytearray(data_start)
-    body = bytearray()
-    head[0:2] = b"RW"
-    head[2] = 3  # major
-    head[3] = 3  # minor
-    struct.pack_into("<I", head, 268, n)
-    for i, c in enumerate(chunks):
-        base = 272 + i * 32
-        struct.pack_into("<QIII", head, base, c.path_hash,
-                        len(body) + data_start, c.csize, c.usize)
-        head[base + 20] = c.ctype
-        head[base + 21] = 0
-        struct.pack_into("<Q", head, base + 24, c.checksum)
-        body += c.raw
-    return bytes(head) + bytes(body)
-
-
-def ascii_safe(stem: str, fallback: str) -> str:
-    """Strip non-ASCII (CJK filenames break the download), keep it tidy."""
+# --- Packaging ---
+def sanitize_filename(stem: str, fallback: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
-    cleaned = re.sub(r"_+", "_", cleaned)
-    return cleaned or fallback
+    return re.sub(r"_+", "_", cleaned) or fallback
 
 
-def package_fantome(out_path, wads, info, preview):
+def package_fantome(out_path: str, wads: Dict[str, bytes], info: dict, preview: Optional[bytes]):
     with zipfile.ZipFile(out_path, "w") as z:
         z.writestr("META/info.json", json.dumps(info, ensure_ascii=False, indent=2))
+        
         if preview is not None and Image is not None:
             buf = io.BytesIO()
             try:
                 Image.open(io.BytesIO(preview)).convert("RGB").save(buf, "PNG")
                 z.writestr("META/image.png", buf.getvalue())
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"Failed to encode preview image: {e}")
+
         for wad_name, wad_bytes in wads.items():
-            # WADs are already compressed internally; store them
             z.writestr(f"WAD/{wad_name}", wad_bytes, zipfile.ZIP_STORED)
 
 
-# --------------------------------------------------------------------------- #
-# Driver
-# --------------------------------------------------------------------------- #
-def convert(src_path, out_dir, *, name=None, author=None,
-            split_vo=True, want_preview=True, fix_cross_champion=False,
-            quiet=False, verbose=False):
-    def log(*a):
-        if not quiet:
-            print(*a)
+# --- Driver ---
+def process_skin(src_path: str, out_dir: str, args: argparse.Namespace) -> str:
+    wad_bytes, preview_bytes = extract_wgz_payload(src_path)
+    if args.no_preview:
+        preview_bytes = None
 
-    def vlog(*a):
-        if verbose and not quiet:
-            print(*a)
-
-    data = open(src_path, "rb").read()
-    if data[:8] != WGZ_MAGIC:
-        raise ValueError(f"{src_path}: not a WGZSkins (.lolgezi) file")
-
-    frames = read_frames(data)
-    wad, preview = find_wad_and_preview(frames)
-    vlog(f"    container: {len(data)/1e6:.1f} MB, {len(frames)} frames; "
-         f"WAD frame {len(wad)/1e6:.1f} MB; "
-         f"preview: {'yes' if preview else 'no'}")
-    if not want_preview:
-        preview = None
-    chunks = read_chunks(wad)
-
-    type_dist = Counter(c.ctype for c in chunks)
-    type_names = {0: "stored", 1: "gzip", 3: "zstd", 4: "zstd-sub"}
-    vlog("    chunk types: " + ", ".join(
-        f"{type_names.get(t, t)}={n}" for t, n in sorted(type_dist.items())))
-
-    valid, total, failed = validate(chunks)
+    chunks = read_chunks(wad_bytes)
+    
+    valid, total, _ = validate_chunks(chunks)
     champ, votes = detect_champion(chunks)
-    log(f"  champion: {champ}   chunks: {valid}/{total} valid")
-    if verbose:
-        top = ", ".join(f"{n}:{v}" for n, v in votes.most_common(5))
-        vlog(f"    champion votes: {top}")
-        if failed:
-            vlog(f"    {len(failed)} chunk(s) failed validation: "
-                 + ", ".join(f"{h:016x}" for h in failed[:8])
-                 + (" ..." if len(failed) > 8 else ""))
+    logger.info(f"Champion: {champ} | Chunks: {valid}/{total} valid")
 
-    # cross-champion references (white-box risk) — detect, report, optionally fix
-    xrefs, xsrc, xbundled = cross_champion_refs(chunks, champ)
+    xrefs, xsrc, xbundled = get_cross_champion_refs(chunks, champ)
     if xrefs:
-        srcs = ", ".join(f"{c}:{n}" for c, n in xsrc.most_common())
-        if verbose:
-            vlog(f"    cross-champion refs: {len(xrefs)} "
-                 f"({xbundled} bundled at FOREIGN paths -> white-box risk) "
-                 f"from {srcs}")
-        if fix_cross_champion:
-            chunks, st = localize_cross_champion(chunks, champ)
-            log(f"  fix-cross-champion: localized {st['mapped']} textures, "
-                f"rewrote {st['rewritten']} refs, added {st['aliased']} chunks")
+        if args.fix_cross_champion:
+            chunks, st = apply_cross_champion_fix(chunks, champ)
+            logger.info(f"Fixed cross-champion: localized {st['mapped']} textures, rewrote {st['rewritten']} refs.")
         else:
-            log(f"  note: {len(xrefs)} cross-champion VFX refs "
-                f"(white-box risk); re-run with --fix-cross-champion to localize")
+            logger.warning(f"Detected {len(xrefs)} cross-champion VFX refs (White-box risk). Run with --fix-cross-champion to resolve.")
 
-    # split out locale voice banks
-    locale_hashes: dict[str, set[int]] = {}
-    banks: list[tuple[str, str]] = []
-    if split_vo:
+    locale_hashes: Dict[str, Set[int]] = {}
+    if not args.no_split_vo:
         locale_hashes, banks = detect_locale_banks(chunks)
-    if verbose and banks:
-        vlog("    voice banks (-> locale wad):")
-        for loc, path in banks:
-            vlog(f"      [{loc}] {path.rsplit('/', 1)[-1]}")
 
-    all_locale = set().union(*locale_hashes.values()) if locale_hashes else set()
-    wads: dict[str, bytes] = {}
-    main_chunks = [c for c in chunks if c.path_hash not in all_locale]
+    all_locale_hashes = set().union(*locale_hashes.values()) if locale_hashes else set()
+    wads: Dict[str, bytes] = {}
+    
+    main_chunks = [c for c in chunks if c.path_hash not in all_locale_hashes]
     wads[f"{champ}.wad.client"] = build_wad(main_chunks)
+    
     for locale, hashes in locale_hashes.items():
         loc_chunks = [c for c in chunks if c.path_hash in hashes]
         wads[f"{champ}.{locale}.wad.client"] = build_wad(loc_chunks)
-        log(f"  locale wad: {champ}.{locale}.wad.client ({len(loc_chunks)} banks)")
+        logger.info(f"Generated locale WAD: {champ}.{locale}.wad.client ({len(loc_chunks)} banks)")
 
-    if verbose:
-        audit, primary = audit_references(chunks)
-        base_like = primary is None or primary.lower() in ("base", "skin0")
-        vlog("    reference audit (bundled / not-bundled by type)"
-             + (f"; skin's own path: Skins/{primary}/" if primary else "") + ":")
-        for ext in sorted(audit):
-            info_ = audit[ext]
-            miss = info_["missing"]
-            # a missing ref under the skin's OWN (non-base) path is the red flag;
-            # missing base-game/shared refs are normal and not flagged
-            suspicious = []
-            if not base_like:
-                for m in miss:
-                    seg = _SKIN_SEG_RE.search(m)
-                    if seg and seg.group(1).lower() == primary.lower():
-                        suspicious.append(m)
-            note = f"  <-- {len(suspicious)} under own Skins/{primary}/ (CHECK)" \
-                if suspicious else ""
-            vlog(f"      .{ext}: {info_['bundled']} bundled, "
-                 f"{len(miss)} from base game{note}")
-            for m in suspicious[:5]:
-                vlog(f"          MISSING: {m}")
-
-    stem = ascii_safe(os.path.splitext(os.path.basename(src_path))[0], champ)
-    out_name = (name or stem)
-    if not out_name.lower().endswith(".fantome"):
-        out_name += ".fantome"
+    stem = sanitize_filename(os.path.splitext(os.path.basename(src_path))[0], champ)
+    out_name = f"{args.name or stem}.fantome"
     out_path = os.path.join(out_dir, out_name)
 
     info = {
-        "Name": name or f"{champ} ({stem})",
-        "Author": author or "lolgezi/WGZSkins import",
+        "Name": args.name or f"{champ} ({stem})",
+        "Author": args.author or "lolgezi/WGZSkins import",
         "Version": "1.0.0",
-        "Description": f"Converted from {os.path.basename(src_path)} "
-                       f"(WGZSkins). Champion={champ}.",
+        "Description": f"Converted from {os.path.basename(src_path)}. Champion={champ}.",
     }
+    
     os.makedirs(out_dir, exist_ok=True)
-    package_fantome(out_path, wads, info, preview)
+    package_fantome(out_path, wads, info, preview_bytes)
+    
     size_mb = os.path.getsize(out_path) / 1e6
-    log(f"  -> {out_path}  ({size_mb:.1f} MB)")
+    logger.info(f"Successfully created: {out_path} ({size_mb:.1f} MB)")
+    
     return out_path
 
 
-def gather_inputs(paths):
+def setup_logger(quiet: bool, verbose: bool):
+    level = logging.WARNING if quiet else (logging.DEBUG if verbose else logging.INFO)
+    logging.basicConfig(level=level, format='%(levelname)s: %(message)s')
+
+
+def gather_inputs(paths: List[str]) -> List[str]:
     files = []
     for p in paths:
         if os.path.isdir(p):
-            files += [os.path.join(p, f) for f in sorted(os.listdir(p))
-                      if f.lower().endswith(".lolgezi")]
+            files.extend(os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().endswith(".lolgezi"))
         else:
             files.append(p)
     return files
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(
-        prog="overthewall",
-        description="Convert WGZSkins (.lolgezi) custom skins to .fantome mods.")
-    ap.add_argument("inputs", nargs="+",
-                    help=".lolgezi file(s), or a folder to batch-convert")
-    ap.add_argument("-o", "--output-dir", default=".",
-                    help="where to write .fantome files (default: current dir)")
-    ap.add_argument("--name", help="override mod name / output filename")
-    ap.add_argument("--author", help="set the mod author in info.json")
-    ap.add_argument("--no-split-vo", action="store_true",
-                    help="keep voice banks in the champion wad (don't split locale)")
-    ap.add_argument("--no-preview", action="store_true",
-                    help="skip embedding the splash preview image")
-    ap.add_argument("--fix-cross-champion", action="store_true",
-                    help="localize particle textures borrowed from other "
-                         "champions to host-local paths (fixes white-box VFX); "
-                         "requires the pyRitoFile package")
-    ap.add_argument("-v", "--verbose", action="store_true",
-                    help="print detailed diagnostics (votes, chunk types, "
-                         "voice banks, and a bundled-vs-missing reference audit)")
-    ap.add_argument("-q", "--quiet", action="store_true")
+    ap = argparse.ArgumentParser(description="Convert WGZSkins (.lolgezi) custom skins to .fantome mods.")
+    ap.add_argument("inputs", nargs="+", help=".lolgezi file(s), or a folder to batch-convert")
+    ap.add_argument("-o", "--output-dir", default=".", help="Output directory")
+    ap.add_argument("--name", help="Override mod name / output filename")
+    ap.add_argument("--author", help="Set the mod author in info.json")
+    ap.add_argument("--no-split-vo", action="store_true", help="Keep voice banks in the champion wad")
+    ap.add_argument("--no-preview", action="store_true", help="Skip embedding the splash preview")
+    ap.add_argument("--fix-cross-champion", action="store_true", help="Localize particle textures to fix white-box VFX")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Enable verbose diagnostics")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Suppress console output")
+    
     args = ap.parse_args(argv)
+    setup_logger(args.quiet, args.verbose)
 
     files = gather_inputs(args.inputs)
     if not files:
-        ap.error("no .lolgezi inputs found")
+        ap.error("No .lolgezi inputs found")
 
-    ok = 0
-    for f in files:
-        if not args.quiet:
-            print(f"[*] {os.path.basename(f)}")
+    successful = 0
+    for file_path in files:
+        logger.info(f"Processing: {os.path.basename(file_path)}")
         try:
-            convert(f, args.output_dir, name=args.name if len(files) == 1 else None,
-                    author=args.author, split_vo=not args.no_split_vo,
-                    want_preview=not args.no_preview,
-                    fix_cross_champion=args.fix_cross_champion,
-                    quiet=args.quiet, verbose=args.verbose)
-            ok += 1
+            process_skin(file_path, args.output_dir, args)
+            successful += 1
         except Exception as e:
-            print(f"  ! failed: {e}", file=sys.stderr)
-    if not args.quiet:
-        print(f"\nDone: {ok}/{len(files)} converted.")
-    return 0 if ok == len(files) else 1
+            logger.error(f"Failed to process {file_path}: {e}", exc_info=args.verbose)
+            
+    logger.info(f"Done: {successful}/{len(files)} converted.")
+    return 0 if successful == len(files) else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
